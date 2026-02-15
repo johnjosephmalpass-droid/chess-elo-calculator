@@ -1,14 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import CoachFeedback from "./CoachFeedback";
-import { evaluatePosition, getBestMove, getBestMoveStyled, initEngine, runSelfTest, setStrength } from "./stockfishEngine.js";
 import {
-  chooseBotElo,
-  getConfidenceLabel,
-  getInitialRatingState,
-  mapMovetimeFromElo,
-  updatePlayerElo,
-} from "./ratingSystem.js";
-import { Chess } from "chess.js";
+  getBestMoveAndEval,
+  getBestMoveStyled,
+  getEvalAfterMove,
+  initEngine,
+  resetEngineCaches,
+  runSelfTest,
+  setStrength,
+} from "./stockfishEngine.js";
 
 
 /**
@@ -21,9 +21,6 @@ import { Chess } from "chess.js";
 
 const FILES = "abcdefgh";
 const RANKS = "12345678";
-const LIVE_ANALYSIS_MOVETIME_MS = 70;
-const POST_GAME_ANALYSIS_MOVETIME_MS = 80;
-
 
 function sqToIdx(sq) {
   const f = FILES.indexOf(sq[0]);
@@ -409,155 +406,6 @@ function gameResult(board, sideToMove, castle) {
   return { type: "stalemate", winner: null };
 }
 
-// --- Tiny eval (used for move-loss stats) ---
-const PIECE_VALUES = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
-
-const PST = {
-  p: [
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [5, 10, 10, -20, -20, 10, 10, 5],
-    [5, -5, -10, 0, 0, -10, -5, 5],
-    [0, 0, 0, 20, 20, 0, 0, 0],
-    [5, 5, 10, 25, 25, 10, 5, 5],
-    [10, 10, 20, 30, 30, 20, 10, 10],
-    [50, 50, 50, 50, 50, 50, 50, 50],
-    [0, 0, 0, 0, 0, 0, 0, 0],
-  ],
-  n: [
-    [-50, -40, -30, -30, -30, -30, -40, -50],
-    [-40, -20, 0, 5, 5, 0, -20, -40],
-    [-30, 5, 10, 15, 15, 10, 5, -30],
-    [-30, 0, 15, 20, 20, 15, 0, -30],
-    [-30, 5, 15, 20, 20, 15, 5, -30],
-    [-30, 0, 10, 15, 15, 10, 0, -30],
-    [-40, -20, 0, 0, 0, 0, -20, -40],
-    [-50, -40, -30, -30, -30, -30, -40, -50],
-  ],
-  b: [
-    [-20, -10, -10, -10, -10, -10, -10, -20],
-    [-10, 5, 0, 0, 0, 0, 5, -10],
-    [-10, 10, 10, 10, 10, 10, 10, -10],
-    [-10, 0, 10, 10, 10, 10, 0, -10],
-    [-10, 5, 5, 10, 10, 5, 5, -10],
-    [-10, 0, 5, 10, 10, 5, 0, -10],
-    [-10, 0, 0, 0, 0, 0, 0, -10],
-    [-20, -10, -10, -10, -10, -10, -10, -20],
-  ],
-  r: [
-    [0, 0, 5, 10, 10, 5, 0, 0],
-    [-5, 0, 0, 0, 0, 0, 0, -5],
-    [-5, 0, 0, 0, 0, 0, 0, -5],
-    [-5, 0, 0, 0, 0, 0, 0, -5],
-    [-5, 0, 0, 0, 0, 0, 0, -5],
-    [-5, 0, 0, 0, 0, 0, 0, -5],
-    [5, 10, 10, 10, 10, 10, 10, 5],
-    [0, 0, 0, 0, 0, 0, 0, 0],
-  ],
-  q: [
-    [-20, -10, -10, -5, -5, -10, -10, -20],
-    [-10, 0, 0, 0, 0, 0, 0, -10],
-    [-10, 0, 5, 5, 5, 5, 0, -10],
-    [-5, 0, 5, 5, 5, 5, 0, -5],
-    [0, 0, 5, 5, 5, 5, 0, -5],
-    [-10, 5, 5, 5, 5, 5, 0, -10],
-    [-10, 0, 5, 0, 0, 0, 0, -10],
-    [-20, -10, -10, -5, -5, -10, -10, -20],
-  ],
-  k: [
-    [20, 30, 10, 0, 0, 10, 30, 20],
-    [20, 20, 0, 0, 0, 0, 20, 20],
-    [-10, -20, -20, -20, -20, -20, -20, -10],
-    [-20, -30, -30, -40, -40, -30, -30, -20],
-    [-30, -40, -40, -50, -50, -40, -40, -30],
-    [-30, -40, -40, -50, -50, -40, -40, -30],
-    [-30, -40, -40, -50, -50, -40, -40, -30],
-    [-30, -40, -40, -50, -50, -40, -40, -30],
-  ],
-};
-
-function evalBoard(board) {
-  let score = 0;
-  for (let r = 0; r < 8; r++) {
-    for (let f = 0; f < 8; f++) {
-      const pc = board[r][f];
-      if (!pc) continue;
-      const base = PIECE_VALUES[pc.p];
-      const pst = PST[pc.p][pc.c === "w" ? r : 7 - r][f];
-      const val = base + pst;
-      score += pc.c === "w" ? val : -val;
-    }
-  }
-  return score;
-}
-
-function heuristicLossForMove(boardBefore, mv, side, castle) {
-  const moves = legalMoves(boardBefore, side, castle);
-  if (moves.length === 0) return 0;
-
-  const scored = moves.map((m) => {
-    const nb = applyMove(boardBefore, m);
-    const s = evalBoard(nb);
-    return { m, v: side === "w" ? s : -s };
-  });
-  scored.sort((a, b) => b.v - a.v);
-  const best = scored[0].v;
-
-  const playedNb = applyMove(boardBefore, mv);
-  const played = side === "w" ? evalBoard(playedNb) : -evalBoard(playedNb);
-
-  return Math.max(0, best - played);
-}
-
-async function stockfishLossForMove(boardBefore, mv, side, castle, plyCount, thinkMs = LIVE_ANALYSIS_MOVETIME_MS) {
-  const legal = legalMoves(boardBefore, side, castle);
-  if (!legal.length) return { cpLoss: 0, classification: "best" };
-
-  const fenBefore = boardToFen(boardBefore, side, castle, plyCount);
-  const bestUci = await getBestMove(fenBefore, thinkMs);
-  const bestParsed = parseUciMove(bestUci);
-
-  const matchedBest = bestParsed
-    ? legal.find(
-        (move) =>
-          move.from === bestParsed.from &&
-          move.to === bestParsed.to &&
-          (move.promo || null) === (bestParsed.promo || null),
-      )
-    : null;
-
-  const bestMove = matchedBest || mv;
-  const playedBoard = applyMove(boardBefore, mv);
-  const bestBoard = applyMove(boardBefore, bestMove);
-
-  const playedFen = boardToFen(playedBoard, opposite(side), updateCastleRights(castle, boardBefore, mv), plyCount + 1);
-  const bestFen = boardToFen(bestBoard, opposite(side), updateCastleRights(castle, boardBefore, bestMove), plyCount + 1);
-
-  const [playedEval, bestEval] = await Promise.all([
-    evaluatePosition(playedFen, thinkMs),
-    evaluatePosition(bestFen, thinkMs),
-  ]);
-
-  // Stockfish `score cp` is reported from White's perspective.
-  // Convert both continuations to the perspective of the side that just moved
-  // so cp-loss is positive when the played move is worse than the best move.
-  const playedCp = playedEval?.cp ?? 0;
-  const bestCp = bestEval?.cp ?? 0;
-  const playedFromMoverPerspective = side === "w" ? playedCp : -playedCp;
-  const bestFromMoverPerspective = side === "w" ? bestCp : -bestCp;
-  const cpLoss = Math.max(0, Math.round(bestFromMoverPerspective - playedFromMoverPerspective));
-  return { cpLoss, classification: classifyLoss(cpLoss) };
-}
-
-async function analyzeMoveQuality(boardBefore, mv, side, castle, plyCount) {
-  try {
-    return await stockfishLossForMove(boardBefore, mv, side, castle, plyCount);
-  } catch (error) {
-    console.warn("Stockfish live move-loss failed, using heuristic fallback", error);
-    const cpLoss = heuristicLossForMove(boardBefore, mv, side, castle);
-    return { cpLoss, classification: classifyLoss(cpLoss) };
-  }
-}
-
 function formatMove(mv) {
   const isCastle =
     (mv.from === "e1" && (mv.to === "g1" || mv.to === "c1")) ||
@@ -568,20 +416,18 @@ function formatMove(mv) {
 
 function boardToFen(board, sideToMove, castle, plyCount = 0) {
   const rows = [];
-  for (let r = 7; r >= 0; r--) {
+  for (let r = 7; r >= 0; r -= 1) {
     let row = "";
     let empty = 0;
-    for (let f = 0; f < 8; f++) {
+    for (let f = 0; f < 8; f += 1) {
       const pc = board[r][f];
-      if (!pc) {
-        empty += 1;
-      } else {
+      if (!pc) empty += 1;
+      else {
         if (empty) {
           row += empty;
           empty = 0;
         }
-        const letter = pc.c === "w" ? pc.p.toUpperCase() : pc.p;
-        row += letter;
+        row += pc.c === "w" ? pc.p.toUpperCase() : pc.p;
       }
     }
     if (empty) row += empty;
@@ -612,152 +458,213 @@ function moveToUci(move) {
   return `${move.from}${move.to}${move.promo || ""}`;
 }
 
-function classifyLoss(cpLoss) {
-  if (cpLoss <= 20) return "best";
-  if (cpLoss <= 50) return "excellent";
-  if (cpLoss <= 90) return "good";
-  if (cpLoss <= 180) return "inaccuracy";
-  if (cpLoss <= 320) return "mistake";
-  return "blunder";
+function clamp(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, n));
 }
 
-function moveScoreFromCpLoss(cpLoss) {
-  const safeLoss = Math.max(0, cpLoss);
-  const score = 100 * Math.exp(-safeLoss / 420);
-  return clamp(Math.round(score), 0, 100);
+function normalizeEvalToPlayerPerspective(evalCpWhitePerspective, fen, playerColor) {
+  const sideToMove = fen.split(" ")[1] === "w" ? "w" : "b";
+  const evalFromWhitePerspective = sideToMove === "w" ? evalCpWhitePerspective : -evalCpWhitePerspective;
+  return playerColor === "w" ? evalFromWhitePerspective : -evalFromWhitePerspective;
 }
 
-function gameAccuracyFromMoveLosses(moveLosses) {
-  if (!moveLosses.length) return 100;
-  const total = moveLosses.reduce((sum, loss) => sum + moveScoreFromCpLoss(loss), 0);
-  return Math.round(total / moveLosses.length);
+function cpToWinProbability(cp) {
+  return 1 / (1 + Math.exp(-((cp / 100) / 0.9)));
 }
 
-function scoreFromUserPerspective(scoreObj, youColor) {
-  const cp = scoreObj?.cp ?? 0;
-  return youColor === "w" ? cp : -cp;
+function materialValue(piece) {
+  if (!piece) return 0;
+  if (piece.p === "n" || piece.p === "b") return 3;
+  if (piece.p === "r") return 5;
+  if (piece.p === "q") return 9;
+  if (piece.p === "p") return 1;
+  return 0;
 }
 
-async function analyzeGameWithStockfish({ moves, youColor, movetimeMs = 100 }) {
-  const chess = new Chess();
-  const maxPlies = 40;
-  const selectedMoves = moves.slice(0, maxPlies);
-
-  const userMoveSnapshots = [];
-
-  for (const move of selectedMoves) {
-    const fenBefore = chess.fen();
-    const parsed = chess.move({ from: move.from, to: move.to, promotion: move.promo || undefined });
-    if (!parsed) continue;
-    const fenAfter = chess.fen();
-    if (move.side === youColor) {
-      userMoveSnapshots.push({ move, fenBefore, fenAfter });
+function totalMaterial(board, color) {
+  let total = 0;
+  for (let r = 0; r < 8; r += 1) {
+    for (let f = 0; f < 8; f += 1) {
+      const piece = board[r][f];
+      if (piece?.c === color) total += materialValue(piece);
     }
   }
+  return total;
+}
 
-  if (!userMoveSnapshots.length) {
-    return {
-      movesAnalyzed: 0,
-      acpl: 0,
-      blunders: 0,
-      mistakes: 0,
-      inaccuracies: 0,
-      goodMoves: 0,
-      excellentMoves: 0,
-      bestMoves: 0,
-      accuracy: 100,
-      moveBreakdown: [],
-      mateSeen: false,
-      catastrophicErrors: 0,
-      endedQuickly: true,
-    };
-  }
+function labelFromAnalysis({ isExactBest, wpLoss, isHang }) {
+  let label = "good";
+  if (isExactBest) label = "best";
+  else if (wpLoss < 0.02) label = "good";
+  else if (wpLoss < 0.06) label = "inaccuracy";
+  else if (wpLoss < 0.15) label = "mistake";
+  else label = "blunder";
 
-  const moveBreakdown = [];
-  let totalLoss = 0;
-  let blunders = 0;
-  let mistakes = 0;
-  let inaccuracies = 0;
-  let goodMoves = 0;
-  let excellentMoves = 0;
-  let bestMoves = 0;
-  let mateSeen = false;
-  let catastrophicErrors = 0;
+  if (isHang && label !== "blunder") return "blunder";
+  return label;
+}
 
-  for (const snapshot of userMoveSnapshots) {
-    const before = await evaluatePosition(snapshot.fenBefore, movetimeMs);
-    const bestMoveUci = await getBestMove(snapshot.fenBefore, movetimeMs);
-
-    const bestChess = new Chess(snapshot.fenBefore);
-    const bestMove = parseUciMove(bestMoveUci);
-    const parsedBest =
-      bestMove &&
-      bestChess.move({
-        from: bestMove.from,
-        to: bestMove.to,
-        promotion: bestMove.promo || undefined,
-      });
-
-    const bestFenAfter = parsedBest ? bestChess.fen() : snapshot.fenAfter;
-    const bestAfter = await evaluatePosition(bestFenAfter, movetimeMs);
-    const after = await evaluatePosition(snapshot.fenAfter, movetimeMs);
-
-    if (before.type === "mate" || after.type === "mate" || bestAfter.type === "mate") mateSeen = true;
-
-    const scoreBefore = scoreFromUserPerspective(before, youColor);
-    const scoreBestAfter = scoreFromUserPerspective(bestAfter, youColor);
-    const scoreAfter = scoreFromUserPerspective(after, youColor);
-    const cpLossFromBest = Math.max(0, Math.round(scoreBestAfter - scoreAfter));
-    const cpLossFromBefore = Math.max(0, Math.round(scoreBefore - scoreAfter));
-    const cpLoss = Math.max(cpLossFromBest, cpLossFromBefore);
-    const classification = classifyLoss(cpLoss);
-
-    if (classification === "blunder") blunders += 1;
-    else if (classification === "mistake") mistakes += 1;
-
-    if (cpLoss >= 500) catastrophicErrors += 1;
-    else if (classification === "inaccuracy") inaccuracies += 1;
-    else if (classification === "good") goodMoves += 1;
-    else if (classification === "excellent") excellentMoves += 1;
-    else if (classification === "best") bestMoves += 1;
-
-    totalLoss += cpLoss;
-    moveBreakdown.push({
-      move: moveToUci(snapshot.move),
-      cpLoss,
-      cpLossFromBest,
-      cpLossFromBefore,
-      scoreBefore,
-      scoreBestAfter,
-      scoreAfter,
-      classification,
-    });
-  }
-
-  const movesAnalyzed = moveBreakdown.length;
-  const acpl = movesAnalyzed ? Math.round(totalLoss / movesAnalyzed) : 0;
-  const weightedPenalty =
-    blunders * 12 + mistakes * 6 + inaccuracies * 2 + goodMoves * 0.5 + excellentMoves * 0.15;
-  const accuracy = clamp(Math.round(100 - acpl * 0.42 - weightedPenalty), 10, 99);
-
+function sanitizeGameAnalysis() {
   return {
-    movesAnalyzed,
-    acpl,
-    blunders,
-    mistakes,
-    inaccuracies,
-    goodMoves,
-    excellentMoves,
-    bestMoves,
-    accuracy,
-    moveBreakdown,
-    mateSeen,
-    catastrophicErrors,
-    endedQuickly: selectedMoves.length < 20,
+    moves: [],
+    accuracyPercent: 100,
+    liveEloEstimate: null,
+    finalEloEstimate: null,
+    blunders: 0,
+    mistakes: 0,
+    inaccuracies: 0,
+    hangs: 0,
   };
 }
 
-const RATING_STORAGE_KEY = "chess-elo-calculator:rating-state";
+async function analyzePlayerMoveWithStockfish({ fenBefore, fenAfter, san, ply, playedMove, playerColor, thinkMs }) {
+  const best = await getBestMoveAndEval(fenBefore, thinkMs);
+  const played = await getEvalAfterMove(fenAfter, thinkMs);
+
+  const evalBestCp = normalizeEvalToPlayerPerspective(best.evalCp, fenBefore, playerColor);
+  const evalPlayedCp = normalizeEvalToPlayerPerspective(played.evalCp, fenAfter, playerColor);
+
+  const cpLoss = Math.max(0, evalBestCp - evalPlayedCp);
+  const wpLoss = Math.max(0, cpToWinProbability(evalBestCp) - cpToWinProbability(evalPlayedCp));
+
+  const playedUci = moveToUci(playedMove);
+  const isExactBest = best.bestMoveUci === playedUci;
+
+  let isHang = false;
+  try {
+    const beforeBoard = fenToBoard(fenAfter);
+    const playerMaterialBefore = totalMaterial(beforeBoard, playerColor);
+    const oppReply = await getBestMoveAndEval(fenAfter, Math.max(80, thinkMs - 20));
+    const parsedReply = parseUciMove(oppReply.bestMoveUci);
+    if (parsedReply) {
+      const afterReplyBoard = applyMove(beforeBoard, parsedReply);
+      const playerMaterialAfter = totalMaterial(afterReplyBoard, playerColor);
+      const materialDrop = playerMaterialBefore - playerMaterialAfter;
+      const replyEvalForPlayer = normalizeEvalToPlayerPerspective(oppReply.evalCp, fenAfter, playerColor);
+      if (materialDrop >= 3 && evalPlayedCp - replyEvalForPlayer >= 200) {
+        isHang = true;
+      }
+    }
+  } catch (error) {
+    console.warn("Hanging-piece check failed", error);
+  }
+
+  const label = labelFromAnalysis({ isExactBest, wpLoss, isHang });
+
+  return {
+    ply,
+    san,
+    fenBefore,
+    fenAfter,
+    bestMoveUci: best.bestMoveUci || null,
+    evalBestCp,
+    evalPlayedCp,
+    cpLoss,
+    wpLoss,
+    label,
+    isHang,
+  };
+}
+
+function fenToBoard(fen) {
+  const [pieces] = fen.split(" ");
+  const rows = pieces.split("/");
+  const board = Array.from({ length: 8 }, () => Array(8).fill(null));
+  for (let fenRank = 0; fenRank < 8; fenRank += 1) {
+    let file = 0;
+    for (const char of rows[fenRank]) {
+      if (/\d/.test(char)) {
+        file += Number(char);
+        continue;
+      }
+      const color = char === char.toUpperCase() ? "w" : "b";
+      const piece = char.toLowerCase();
+      const boardRank = 7 - fenRank;
+      board[boardRank][file] = { c: color, p: piece };
+      file += 1;
+    }
+  }
+  return board;
+}
+
+function getCoachMessageFromMove(moveAnalysis, bestSan = null) {
+  const cpLoss = Math.round(moveAnalysis.cpLoss ?? 0);
+  if (moveAnalysis.label === "best") {
+    return `Excellent. Best move found (cp loss ${cpLoss}). Keep this level of precision.`;
+  }
+  if (moveAnalysis.label === "good") {
+    return `Good move (cp loss ${cpLoss}). You kept the position stable.`;
+  }
+  if (moveAnalysis.label === "inaccuracy") {
+    return `Inaccuracy (cp loss ${cpLoss}). Better was ${bestSan || moveAnalysis.bestMoveUci || "the engine line"}.`;
+  }
+  if (moveAnalysis.label === "mistake") {
+    return `Mistake (cp loss ${cpLoss}). Consider ${bestSan || moveAnalysis.bestMoveUci || "the best move"} to keep your chances.`;
+  }
+  if (moveAnalysis.isHang) {
+    return `Blunder — hanging material detected (cp loss ${cpLoss}). Best was ${bestSan || moveAnalysis.bestMoveUci || "the engine move"}.`;
+  }
+  return `Blunder (cp loss ${cpLoss}). Best was ${bestSan || moveAnalysis.bestMoveUci || "the engine move"}.`;
+}
+
+function computeLiveElo(nextAnalysis, prevLiveElo) {
+  const eloFromAcc = 400 + 20 * nextAnalysis.accuracyPercent;
+  const eloPenalty =
+    120 * nextAnalysis.blunders +
+    60 * nextAnalysis.mistakes +
+    25 * nextAnalysis.inaccuracies +
+    80 * nextAnalysis.hangs;
+  const rawLiveElo = clamp(eloFromAcc - eloPenalty, 100, 3000);
+  if (prevLiveElo == null) return rawLiveElo;
+  return prevLiveElo + 0.25 * (rawLiveElo - prevLiveElo);
+}
+
+function applyMoveAnalysisToGameAnalysis(prev, moveAnalysis) {
+  const moves = [...prev.moves, moveAnalysis];
+  const blunders = prev.blunders + (moveAnalysis.label === "blunder" ? 1 : 0);
+  const mistakes = prev.mistakes + (moveAnalysis.label === "mistake" ? 1 : 0);
+  const inaccuracies = prev.inaccuracies + (moveAnalysis.label === "inaccuracy" ? 1 : 0);
+  const hangs = prev.hangs + (moveAnalysis.isHang ? 1 : 0);
+
+  const moveScores = moves.map((m) => Math.exp(-Math.max(0, m.cpLoss || 0) / 80));
+  const accuracyPercent = clamp((100 * moveScores.reduce((a, b) => a + b, 0)) / moveScores.length, 0, 100);
+
+  const next = {
+    ...prev,
+    moves,
+    blunders,
+    mistakes,
+    inaccuracies,
+    hangs,
+    accuracyPercent,
+  };
+
+  next.liveEloEstimate = computeLiveElo(next, prev.liveEloEstimate);
+  return next;
+}
+
+function computeFinalElo({ gameAnalysis, resultScore, botEloHidden, totalPlies, priorStoredElo }) {
+  const sClamped = clamp(resultScore, 0.05, 0.95);
+  const eloResult = botEloHidden + 400 * Math.log10(sClamped / (1 - sClamped));
+  const eloMovesRaw =
+    400 +
+    20 * gameAnalysis.accuracyPercent -
+    (180 * gameAnalysis.blunders +
+      80 * gameAnalysis.mistakes +
+      30 * gameAnalysis.inaccuracies +
+      80 * gameAnalysis.hangs);
+  const eloMoves = clamp(eloMovesRaw, 100, 3000);
+
+  const lambda = totalPlies < 20 ? 0.35 : 0.5;
+  const finalElo = lambda * eloResult + (1 - lambda) * eloMoves;
+  const stored = Number.isFinite(priorStoredElo)
+    ? priorStoredElo + 0.35 * (finalElo - priorStoredElo)
+    : finalElo;
+
+  return Math.round(clamp(stored, 100, 3000));
+}
+
+const RATING_STORAGE_KEY = "chess-elo-calculator:player-elo";
 const PERSONALITY_STORAGE_KEY = "chess-elo-calculator:bot-personality";
 
 const THEMES = [
@@ -846,75 +753,6 @@ const BOT_PERSONALITIES = [
   },
 ];
 
-// ---- Fun percentile + level (VERY approximate) ----
-// Vibes-based percentiles for UI fun (not official).
-const PERCENTILE_POINTS = [
-  [200, 5],
-  [400, 12],
-  [600, 25],
-  [800, 45],
-  [1000, 62],
-  [1200, 75],
-  [1400, 86],
-  [1600, 92],
-  [1800, 96],
-  [2000, 98.3],
-  [2200, 99.2],
-  [2400, 99.7],
-];
-
-function lerp(a, b, t) {
-  return a + (b - a) * t;
-}
-function clamp(n, lo, hi) {
-  return Math.max(lo, Math.min(hi, n));
-}
-
-// returns "betterThan" percent (e.g. 86 => better than 86% of players)
-function approxPercentileBetterThan(elo) {
-  const e = clamp(elo, 200, 2400);
-  for (let i = 0; i < PERCENTILE_POINTS.length - 1; i++) {
-    const [e1, p1] = PERCENTILE_POINTS[i];
-    const [e2, p2] = PERCENTILE_POINTS[i + 1];
-    if (e >= e1 && e <= e2) {
-      const t = (e - e1) / (e2 - e1);
-      return lerp(p1, p2, t);
-    }
-  }
-  return 99.7;
-}
-
-function chessLevel(elo) {
-  if (elo >= 2100) return { name: "Certified Menace", tone: "good", emoji: "🧨" };
-  if (elo >= 1800) return { name: "Cracked", tone: "good", emoji: "🔥" };
-  if (elo >= 1550) return { name: "Very Strong", tone: "good", emoji: "💎" };
-  if (elo >= 1350) return { name: "Really Solid", tone: "neutral", emoji: "🧠" };
-  if (elo >= 1150) return { name: "Dangerous", tone: "neutral", emoji: "⚠️" };
-  if (elo >= 950) return { name: "Improving Fast", tone: "neutral", emoji: "📈" };
-  if (elo >= 750) return { name: "Beginner With Bite", tone: "warn", emoji: "🦷" };
-  return { name: "Chaos Enjoyer", tone: "warn", emoji: "🌀" };
-}
-
-function egoLine({ avgLoss, blunders, result }) {
-  if (result === "win" && blunders === 0) return "You just played clean chess. No blunders. That’s illegal.";
-  if (result === "win") return "W secured. The bot is going to need therapy.";
-  if (avgLoss < 80) return "Your moves are spicy. You’re seeing tactics other people don’t.";
-  if (blunders === 0) return "No blunders… you’re officially harder to beat than your friends.";
-  return "The vibe is there. The execution is loading… but when it hits, it’ll be nasty.";
-}
-
-function buildBadges({ avgLoss, blunders, movesPlayed, result, vs }) {
-  const badges = [];
-  if (blunders === 0 && movesPlayed >= 10) badges.push({ label: "No blunders", emoji: "🧼", tone: "good" });
-  if (avgLoss <= 70 && movesPlayed >= 10) badges.push({ label: "High accuracy", emoji: "🎯", tone: "good" });
-  if (result === "win") badges.push({ label: "W merchant", emoji: "🏆", tone: "good" });
-  if (movesPlayed >= 25) badges.push({ label: "Endgame grinder", emoji: "🧱", tone: "neutral" });
-  if (vs >= 80) badges.push({ label: "Fearless vs strong bot", emoji: "🦾", tone: "neutral" });
-  if (avgLoss >= 180) badges.push({ label: "Tactical gambler", emoji: "🎲", tone: "warn" });
-  if (blunders >= 2) badges.push({ label: "Blunder enthusiast", emoji: "🫠", tone: "bad" });
-  return badges.slice(0, 6);
-}
-
 function Pill({ children, tone = "neutral" }) {
   const toneCls =
     tone === "good"
@@ -932,38 +770,28 @@ function Pill({ children, tone = "neutral" }) {
 }
 
 export default function App() {
-  const initialRatingState = useMemo(() => {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(RATING_STORAGE_KEY) || "null");
-      return parsed && typeof parsed.playerElo === "number" && Number.isFinite(parsed.gamesRated)
-        ? {
-            ...getInitialRatingState(),
-            ...parsed,
-            confidence: getConfidenceLabel(parsed.gamesRated || 0),
-          }
-        : getInitialRatingState();
-    } catch {
-      return getInitialRatingState();
-    }
+  const storedPlayerElo = useMemo(() => {
+    const raw = localStorage.getItem(RATING_STORAGE_KEY);
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : null;
   }, []);
 
   const [board, setBoard] = useState(makeStartBoard);
   const [turn, setTurn] = useState("w");
   const [selected, setSelected] = useState(null);
   const [status, setStatus] = useState("Play");
-  const [botEloUsedThisGame, setBotEloUsedThisGame] = useState(1200);
-  const [currentMoveTimeMs, setCurrentMoveTimeMs] = useState(200);
+  const [botEloUsedThisGame, setBotEloUsedThisGame] = useState(1000);
+  const [currentMoveTimeMs] = useState(150);
   const [selfTestResult, setSelfTestResult] = useState("");
   const [selfTestError, setSelfTestError] = useState("");
   const [selfTestBusy, setSelfTestBusy] = useState(false);
   const [themeId, setThemeId] = useState("nebula");
-  const [moves, setMoves] = useState([]); // {from,to,promo,side,loss,classification,pendingAnalysis}
+  const [moves, setMoves] = useState([]);
   const [analysisQueueBusy, setAnalysisQueueBusy] = useState(false);
   const [result, setResult] = useState(null);
-  const [lastRatedSummary, setLastRatedSummary] = useState(null);
-  const [lastGameSummaryForBot, setLastGameSummaryForBot] = useState(initialRatingState.lastGameSummary || null);
-  const [debugInfo, setDebugInfo] = useState(null);
-  const [ratingState, setRatingState] = useState(initialRatingState);
+  const [gameAnalysis, setGameAnalysis] = useState(() => sanitizeGameAnalysis());
+  const [playerEloDisplayed, setPlayerEloDisplayed] = useState(storedPlayerElo == null ? "Unknown" : Math.round(storedPlayerElo));
+  const [coachMessage, setCoachMessage] = useState("Play a move to get coaching feedback.");
   const [personalityId, setPersonalityId] = useState(() => {
     const saved = localStorage.getItem(PERSONALITY_STORAGE_KEY);
     return BOT_PERSONALITIES.some((p) => p.id === saved) ? saved : "strategist";
@@ -984,8 +812,6 @@ export default function App() {
     () => BOT_PERSONALITIES.find((item) => item.id === personalityId) || BOT_PERSONALITIES[0],
     [personalityId],
   );
-  const isDebug = useMemo(() => new URLSearchParams(window.location.search).get("debug") === "1", []);
-
   // rotate board so YOU are always at the bottom (like chess.com)
   const squares = useMemo(() => {
     const out = [];
@@ -1002,34 +828,6 @@ export default function App() {
       .map((m) => m.to);
   }, [board, turn, selected, castle]);
 
-  const yourSummary = useMemo(() => {
-    const yourMoves = moves.filter((m) => m.side === youColor);
-    const movesPlayed = yourMoves.length;
-    const avgLoss = movesPlayed
-      ? Math.round(yourMoves.reduce((a, m) => a + m.loss, 0) / movesPlayed)
-      : 0;
-    const blunders = yourMoves.filter((m) => m.loss > 300).length;
-    return { movesPlayed, avgLoss, blunders };
-  }, [moves, youColor]);
-
-  const analysis = useMemo(() => {
-    const yourMoves = moves.filter((m) => m.side === youColor);
-    const recent = yourMoves.slice(-5);
-    const recentAvg = recent.length
-      ? Math.round(recent.reduce((a, m) => a + m.loss, 0) / recent.length)
-      : null;
-    let streak = 0;
-    for (let i = yourMoves.length - 1; i >= 0; i--) {
-      if (yourMoves[i].loss < 70) streak += 1;
-      else break;
-    }
-    const moveLosses = yourMoves
-      .map((m) => m.loss)
-      .filter((loss) => Number.isFinite(loss));
-    const accuracy = gameAccuracyFromMoveLosses(moveLosses);
-    return { recentAvg, streak, accuracy };
-  }, [moves, youColor, yourSummary.avgLoss]);
-
   useEffect(() => {
     initEngine().catch((error) => {
       console.error("Failed to initialize Stockfish", error);
@@ -1037,18 +835,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const nextBotElo = chooseBotElo(ratingState, lastGameSummaryForBot);
-    const nextMoveTime = mapMovetimeFromElo(nextBotElo);
-    setBotEloUsedThisGame(nextBotElo);
-    setCurrentMoveTimeMs(nextMoveTime);
-    setStrength({ elo: nextBotElo, movetimeMs: nextMoveTime }).catch((error) => {
+    setBotEloUsedThisGame(1000);
+    setStrength({ elo: 1000 }).catch((error) => {
       console.error("Failed to set bot strength", error);
     });
-  }, [ratingState, lastGameSummaryForBot]);
-
-  useEffect(() => {
-    localStorage.setItem(RATING_STORAGE_KEY, JSON.stringify(ratingState));
-  }, [ratingState]);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem(PERSONALITY_STORAGE_KEY, personalityId);
@@ -1068,43 +859,36 @@ export default function App() {
     setAnalysisQueueBusy(true);
 
     const runAnalysis = async () => {
-      const boardBefore = pendingMove.boardBefore ? pendingMove.boardBefore.map((row) => row.map((cell) => (cell ? { ...cell } : null))) : null;
-      const castleBefore = pendingMove.castleBefore ? { ...pendingMove.castleBefore } : null;
-      if (!boardBefore || !castleBefore) {
-        setMoves((prev) =>
-          prev.map((m) =>
-            m.id === pendingMove.id
-              ? { ...m, pendingAnalysis: false, boardBefore: undefined, castleBefore: undefined }
-              : m,
-          ),
-        );
-        if (isMountedRef.current) setAnalysisQueueBusy(false);
-        return;
-      }
-
       try {
-        const analysisResult = await analyzeMoveQuality(
-          boardBefore,
-          pendingMove,
-          pendingMove.side,
-          castleBefore,
-          pendingMove.plyBefore,
-        );
+        const moveAnalysis = await analyzePlayerMoveWithStockfish({
+          fenBefore: pendingMove.fenBefore,
+          fenAfter: pendingMove.fenAfter,
+          san: pendingMove.san,
+          ply: pendingMove.ply,
+          playedMove: pendingMove,
+          playerColor: youColor,
+          thinkMs: currentMoveTimeMs,
+        });
 
         setMoves((prev) =>
           prev.map((m) =>
             m.id === pendingMove.id
               ? {
                   ...m,
-                  loss: analysisResult.cpLoss,
-                  classification: analysisResult.classification,
+                  loss: moveAnalysis.cpLoss,
+                  classification: moveAnalysis.label,
                   pendingAnalysis: false,
-                  boardBefore: undefined,
-                  castleBefore: undefined,
+                  analysis: moveAnalysis,
                 }
               : m,
           ),
         );
+
+        setGameAnalysis((prev) => {
+          const next = applyMoveAnalysisToGameAnalysis(prev, moveAnalysis);
+          setCoachMessage(getCoachMessageFromMove(moveAnalysis));
+          return next;
+        });
       } catch (error) {
         console.error("Live move analysis failed", error);
         setMoves((prev) => prev.map((m) => (m.id === pendingMove.id ? { ...m, pendingAnalysis: false } : m)));
@@ -1114,7 +898,7 @@ export default function App() {
     };
 
     runAnalysis();
-  }, [analysisQueueBusy, moves, youColor, result]);
+  }, [analysisQueueBusy, moves, youColor, result, currentMoveTimeMs]);
 
   async function handleSelfTest() {
     setSelfTestBusy(true);
@@ -1140,7 +924,7 @@ export default function App() {
     let cancelled = false;
 
     const playBotMove = async () => {
-      setStatus(ratingState.gamesRated < 5 ? "Calibrating…" : "Refining…");
+      setStatus("Bot thinking…");
 
       const legal = legalMoves(board, turn, castle);
       if (!legal.length) return;
@@ -1197,62 +981,40 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [turn, botPlays, board, result, castle, youColor, personality, moves.length, currentMoveTimeMs, ratingState.gamesRated]);
+  }, [turn, botPlays, board, result, castle, youColor, personality, moves.length, currentMoveTimeMs]);
 
-  async function finishGame(gr, movesForGame) {
+  function finishGame(gr, movesForGame) {
     let resText = "Draw";
+    let resultScore = 0.5;
     let res = "draw";
     if (gr.type === "checkmate") {
       resText = `${gr.winner === "w" ? "White" : "Black"} wins by checkmate`;
       res = gr.winner === youColor ? "win" : "loss";
-    } else {
-      resText = "Draw (stalemate)";
-      res = "draw";
+      resultScore = gr.winner === youColor ? 1 : 0;
     }
 
     setResult({ ...gr, text: resText, yours: res });
     setStatus(resText);
 
-    const analysisSummary = await analyzeGameWithStockfish({
-      moves: movesForGame,
-      youColor,
-      movetimeMs: POST_GAME_ANALYSIS_MOVETIME_MS,
-    }).catch((error) => {
-      console.error("Post-game analysis failed", error);
-      return {
-        movesAnalyzed: 0,
-        acpl: 0,
-        blunders: 0,
-        mistakes: 0,
-        inaccuracies: 0,
-        accuracy: 50,
-        moveBreakdown: [],
-        mateSeen: false,
-        catastrophicErrors: 0,
-        endedQuickly: true,
-      };
+    const storedNow = Number(localStorage.getItem(RATING_STORAGE_KEY));
+    const finalEloEstimate = computeFinalElo({
+      gameAnalysis,
+      resultScore,
+      botEloHidden: botEloUsedThisGame,
+      totalPlies: movesForGame.length,
+      priorStoredElo: Number.isFinite(storedNow) ? storedNow : null,
     });
 
-    const ratingUpdate = updatePlayerElo(ratingState, botEloUsedThisGame, res, analysisSummary);
-    setRatingState(ratingUpdate.nextState);
-    setLastRatedSummary({
-      playerElo: ratingUpdate.nextState.playerElo,
-      uncertainty: ratingUpdate.summary.uncertainty,
-      confidence: ratingUpdate.summary.confidence,
-      rangeLow: ratingUpdate.nextState.rangeLow,
-      rangeHigh: ratingUpdate.nextState.rangeHigh,
-      performanceElo: ratingUpdate.summary.performanceElo,
-    });
-    setLastGameSummaryForBot(ratingUpdate.nextState.lastGameSummary);
-    setDebugInfo({
-      botEloUsedThisGame,
-      expectedScore: ratingUpdate.summary.expectedScore,
-      kFactor: ratingUpdate.summary.kFactor,
-      performanceElo: ratingUpdate.summary.performanceElo,
-      alpha: ratingUpdate.summary.alpha,
-      clampLow: ratingUpdate.summary.clampedLow,
-      clampHigh: ratingUpdate.summary.clampedHigh,
-    });
+    localStorage.setItem(RATING_STORAGE_KEY, String(finalEloEstimate));
+    setPlayerEloDisplayed(finalEloEstimate);
+    setGameAnalysis((prev) => ({ ...prev, finalEloEstimate }));
+    setCoachMessage(
+      res === "win"
+        ? "Great win. Review any mistakes and convert advantages cleaner next game."
+        : res === "loss"
+        ? "Game over. Focus first on reducing blunders and hangs."
+        : "Draw. Tighten move quality in critical moments for a higher rating estimate.",
+    );
   }
 
   function reset() {
@@ -1267,6 +1029,8 @@ export default function App() {
     setCheckedKingSquare(null);
     setBotGlowSquare(null);
     setBotStatusLine(personality.quips[0]);
+    setGameAnalysis(sanitizeGameAnalysis());
+    setCoachMessage("Play a move to get coaching feedback.");
   }
 
 
@@ -1300,26 +1064,27 @@ export default function App() {
       }
     }
 
-    const boardSnapshot = cloneBoard(board);
-    const castleSnapshot = { ...castle };
     const moveId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const fenBefore = boardToFen(board, turn, castle, moves.length);
 
     const nextCastle = updateCastleRights(castle, board, candidate);
 
     const nb = applyMove(board, candidate);
     const nextTurn = opposite(turn);
     const gr = gameResult(nb, nextTurn, nextCastle);
+    const fenAfter = boardToFen(nb, nextTurn, nextCastle, moves.length + 1);
 
     const pendingMove = {
       ...candidate,
       id: moveId,
       side: turn,
       loss: 0,
-      classification: "best",
+      classification: "unknown",
       pendingAnalysis: true,
-      boardBefore: boardSnapshot,
-      castleBefore: castleSnapshot,
-      plyBefore: moves.length,
+      fenBefore,
+      fenAfter,
+      ply: moves.length + 1,
+      san: formatMove(candidate),
     };
 
     setBoard(nb);
@@ -1339,17 +1104,15 @@ export default function App() {
   const turnTone = result ? "neutral" : turn === youColor ? "good" : "warn";
 
   const resultTone = result?.yours === "win" ? "good" : result?.yours === "loss" ? "bad" : "neutral";
-  const hasRatedGames = ratingState.gamesRated > 0;
-  const currentGameNumber = ratingState.gamesRated + 1;
+  const hasRatedGames = playerEloDisplayed !== "Unknown";
+  const currentGameNumber = Math.floor(moves.length / 2) + 1;
 
   function resetAllProgress() {
-    const freshRatingState = getInitialRatingState();
     reset();
-    setRatingState(freshRatingState);
-    setLastRatedSummary(null);
-    setLastGameSummaryForBot(null);
-    setDebugInfo(null);
     localStorage.removeItem(RATING_STORAGE_KEY);
+    resetEngineCaches();
+    setPlayerEloDisplayed("Unknown");
+    setBotEloUsedThisGame(1000);
   }
 
   return (
@@ -1411,13 +1174,13 @@ Mode: <b>Rated</b>
                 <div className="text-2xl font-bold text-sky-100">
                   {hasRatedGames ? (
                     <>
-                      {ratingState.playerElo} <span className="text-sm font-medium">({ratingState.rangeLow}–{ratingState.rangeHigh})</span>
+                      {playerEloDisplayed}
                     </>
                   ) : (
                     <span className="text-xl">Unknown (play game 1)</span>
                   )}
                 </div>
-                <div className="text-xs text-sky-200/90 mt-1">Confidence: {ratingState.confidence}</div>
+                <div className="text-xs text-sky-200/90 mt-1">Bot Elo hidden: {botEloUsedThisGame}</div>
                 {!result ? <div className="text-xs text-sky-300/90 mt-1">Adjusting…</div> : null}
               </div>
 
@@ -1439,26 +1202,13 @@ Mode: <b>Rated</b>
 
             <div className="rounded-2xl border border-sky-300/20 bg-sky-500/10 p-4">
               <div className="text-sm sm:text-base font-medium text-sky-100">
-                Range: {hasRatedGames ? `${ratingState.rangeLow}–${ratingState.rangeHigh}` : "Unknown"}
+                Live Elo: {gameAnalysis.liveEloEstimate == null ? "Unknown" : Math.round(gameAnalysis.liveEloEstimate)}
               </div>
-              <div className="text-xs text-sky-200/90 mt-1">Confidence: {ratingState.confidence}</div>
-              {lastRatedSummary ? (
-                <div className="text-xs text-sky-100 mt-2">
-                  Updated estimate: {lastRatedSummary.playerElo} ({lastRatedSummary.rangeLow}–{lastRatedSummary.rangeHigh})
-                </div>
-              ) : null}
-              {ratingState.lastGameSummary ? (
-                <details className="mt-2 text-xs text-sky-100/95">
-                  <summary className="cursor-pointer">Last game</summary>
-                  <div className="mt-1">
-                    vs unknown • Result: {ratingState.lastGameSummary.result} • ACPL: {ratingState.lastGameSummary.acpl} • Blunders: {ratingState.lastGameSummary.blunders} • Performance: {ratingState.lastGameSummary.performanceElo} (±{ratingState.lastGameSummary.performanceRange?.halfWidth || 200})
-                  </div>
-                </details>
-              ) : null}
-              {isDebug && debugInfo ? (
-                <div className="text-xs text-sky-200 mt-2">
-                  debug — botEloUsedThisGame: {debugInfo.botEloUsedThisGame} · performanceElo: {debugInfo.performanceElo} · expectedScore: {debugInfo.expectedScore.toFixed(3)} · K: {debugInfo.kFactor} · alpha: {debugInfo.alpha.toFixed(2)} · clamp: {debugInfo.clampLow}..{debugInfo.clampHigh}
-                </div>
+              <div className="text-xs text-sky-200/90 mt-1">Bot Elo hidden: {botEloUsedThisGame}</div>
+              <div className="text-xs text-sky-200/90 mt-1">Accuracy: {Math.round(gameAnalysis.accuracyPercent)}%</div>
+              <div className="text-xs text-sky-200/90 mt-1">Blunders {gameAnalysis.blunders} · Mistakes {gameAnalysis.mistakes} · Inaccuracies {gameAnalysis.inaccuracies} · Hangs {gameAnalysis.hangs}</div>
+              {gameAnalysis.finalEloEstimate != null ? (
+                <div className="text-xs text-sky-100 mt-2">Final Elo estimate: {gameAnalysis.finalEloEstimate}</div>
               ) : null}
             </div>
 
@@ -1471,10 +1221,10 @@ Mode: <b>Rated</b>
 
                 <div className="flex items-center gap-3 text-sm">
                   <span className="text-neutral-300">Avg loss</span>
-                  <span className="font-semibold">{yourSummary.avgLoss}cp</span>
+                  <span className="font-semibold">{Math.round(gameAnalysis.accuracyPercent)}%</span>
                   <span className="text-neutral-500">·</span>
                   <span className="text-neutral-300">Blunders</span>
-                  <span className="font-semibold">{yourSummary.blunders}</span>
+                  <span className="font-semibold">{gameAnalysis.blunders}</span>
                 </div>
               </div>
 
@@ -1597,7 +1347,7 @@ Mode: <b>Rated</b>
 
                   <div className="rounded-2xl border border-white/10 bg-neutral-950/45 p-4 shadow-lg">
                     <div className="text-sm uppercase tracking-wide text-neutral-300 mb-2">Coach</div>
-                    <CoachFeedback moves={moves} youColor={youColor} result={result} />
+                    <CoachFeedback message={coachMessage} result={result} />
                   </div>
                 </div>
 
@@ -1718,35 +1468,29 @@ Mode: <b>Rated</b>
                 <div className="rounded-2xl border border-white/10 bg-neutral-950/40 p-3">
                   <div className="text-xs text-neutral-400">Accuracy pulse</div>
                   <div className="mt-1 flex items-center justify-between">
-                    <div className="text-lg font-semibold text-white">{analysis.accuracy}%</div>
+                    <div className="text-lg font-semibold text-white">{Math.round(gameAnalysis.accuracyPercent)}%</div>
                     <div className="text-xs text-neutral-400">based on avg loss</div>
                   </div>
                   <div className="mt-2 h-2 rounded-full bg-white/10 overflow-hidden">
-                    <div className="h-full" style={{ width: `${analysis.accuracy}%`, background: theme.accent }} />
+                    <div className="h-full" style={{ width: `${Math.round(gameAnalysis.accuracyPercent)}%`, background: theme.accent }} />
                   </div>
                 </div>
 
                 <div className="rounded-2xl border border-white/10 bg-neutral-950/40 p-3">
                   <div className="text-xs text-neutral-400">Momentum (last 5)</div>
                   <div className="mt-1 text-lg font-semibold text-white">
-                    {analysis.recentAvg === null ? "--" : `${analysis.recentAvg}cp`}
+                    {gameAnalysis.liveEloEstimate == null ? "--" : Math.round(gameAnalysis.liveEloEstimate)}
                   </div>
                   <div className="text-xs text-neutral-400 mt-1">
-                    {analysis.recentAvg === null
-                      ? "Play a few moves to unlock trends."
-                      : analysis.recentAvg < yourSummary.avgLoss
-                      ? "Trending up. Keep the pressure!"
-                      : "Steady. Look for one tactical upgrade."}
+                    {gameAnalysis.liveEloEstimate == null ? "Play a few moves to unlock trends." : "Live estimate updates every analyzed move."}
                   </div>
                 </div>
 
                 <div className="rounded-2xl border border-white/10 bg-neutral-950/40 p-3">
                   <div className="text-xs text-neutral-400">Good-move streak</div>
-                  <div className="mt-1 text-lg font-semibold text-white">{analysis.streak}</div>
+                  <div className="mt-1 text-lg font-semibold text-white">{gameAnalysis.moves.length}</div>
                   <div className="text-xs text-neutral-400 mt-1">
-                    {analysis.streak >= 4
-                      ? "You’re in the zone. Stay calm."
-                      : "String 4 clean moves for a streak bonus."}
+                    {gameAnalysis.moves.length >= 4 ? "You’re building consistency." : "String together quality moves."}
                   </div>
                 </div>
               </div>
@@ -1754,11 +1498,7 @@ Mode: <b>Rated</b>
               <div className="p-4 rounded-2xl bg-neutral-950/40 border border-white/10">
                 <div className="text-sm text-neutral-200 font-medium">Elo encouragement</div>
                 <div className="text-xs text-neutral-400 mt-1">
-                  {yourSummary.blunders === 0 && yourSummary.movesPlayed >= 8
-                    ? "No blunders so far. You’re piloting a clean game."
-                    : yourSummary.avgLoss < 70
-                    ? "Strong accuracy. Your next jump is in endgame technique."
-                    : "Focus on one move quality: avoid hanging pieces and you’ll climb fast."}
+                  {coachMessage}
                 </div>
               </div>
 
