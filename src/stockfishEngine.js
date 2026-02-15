@@ -1,4 +1,4 @@
-const DEFAULT_MOVE_TIME_MS = 250;
+const DEFAULT_MOVE_TIME_MS = 150;
 const HARD_SEARCH_TIMEOUT_MS = 2000;
 const MATE_CP_BASE = 10000;
 
@@ -146,6 +146,20 @@ function parseInfoScore(line) {
   if (!cpMatch) return null;
   const cp = Number.parseInt(cpMatch[1], 10);
   return { type: "cp", value: cp, cp };
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function mateToCp(mateDistance) {
+  const sign = Math.sign(mateDistance || 1);
+  const raw = sign * (100000 - Math.abs(mateDistance) * 1000);
+  return clamp(raw, -10000, 10000);
+}
+
+function clampEvalForAccuracy(cp) {
+  return clamp(Math.round(cp), -1000, 1000);
 }
 
 function parseInfoMultiPv(line) {
@@ -325,6 +339,42 @@ async function searchBestMoveOnce(fen, thinkMs) {
   return bestmove;
 }
 
+async function searchBestMoveAndEvalOnce(fen, thinkMs) {
+  await initEngine();
+  await syncReady();
+
+  const moveTime = Math.max(50, Math.round(thinkMs ?? DEFAULT_MOVE_TIME_MS));
+  post(`position fen ${fen}`);
+  post(`go movetime ${moveTime}`);
+
+  let latestCp = 0;
+
+  while (true) {
+    const line = await waitForNextLine(
+      HARD_SEARCH_TIMEOUT_MS,
+      `Stockfish bestmove+eval timeout after ${HARD_SEARCH_TIMEOUT_MS}ms`,
+    );
+
+    const parsed = parseInfoScore(line);
+    if (parsed) {
+      latestCp = parsed.type === "mate" ? mateToCp(parsed.value) : parsed.cp;
+    }
+
+    if (line.startsWith("bestmove ")) {
+      const bestMoveUci = line.split(/\s+/)[1];
+      if (!bestMoveUci || bestMoveUci === "(none)") {
+        throw new Error("Stockfish returned no legal bestmove");
+      }
+
+      return {
+        bestMoveUci,
+        evalCp: clampEvalForAccuracy(latestCp),
+        rawEvalCp: latestCp,
+      };
+    }
+  }
+}
+
 async function searchEvaluationOnce(fen, thinkMs) {
   await initEngine();
   await syncReady();
@@ -442,6 +492,41 @@ export async function evaluatePosition(fen, thinkMs = 100) {
 export async function runSelfTest() {
   const startFen = "rn1qkbnr/pppb1ppp/3pp3/8/3PP3/2N2N2/PPP2PPP/R1BQKB1R w KQkq - 0 5";
   return getBestMove(startFen, DEFAULT_MOVE_TIME_MS);
+}
+
+export function resetEngineCaches() {
+  evaluationCache.clear();
+}
+
+export async function getBestMoveAndEval(fen, thinkMs = DEFAULT_MOVE_TIME_MS) {
+  if (!fen || typeof fen !== "string") {
+    throw new Error("A FEN string is required for getBestMoveAndEval");
+  }
+
+  return withQueue(async () => {
+    try {
+      return await searchBestMoveAndEvalOnce(fen, thinkMs);
+    } catch (error) {
+      const isTimeout = /timeout/i.test(error?.message || "");
+      if (!isTimeout) throw error;
+
+      await restartEngine(error.message);
+      return searchBestMoveAndEvalOnce(fen, thinkMs);
+    }
+  });
+}
+
+export async function getEvalAfterMove(fenAfter, thinkMs = DEFAULT_MOVE_TIME_MS) {
+  if (!fenAfter || typeof fenAfter !== "string") {
+    throw new Error("A FEN string is required for getEvalAfterMove");
+  }
+
+  const evalResult = await evaluatePosition(fenAfter, thinkMs);
+  const rawEvalCp = evalResult?.type === "mate" ? mateToCp(evalResult.value) : evalResult?.cp ?? 0;
+  return {
+    evalCp: clampEvalForAccuracy(rawEvalCp),
+    rawEvalCp,
+  };
 }
 
 export async function getBestMoveStyled(fen, personalityId = "strategist", thinkMs = DEFAULT_MOVE_TIME_MS) {
