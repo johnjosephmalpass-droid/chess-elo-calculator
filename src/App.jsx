@@ -492,16 +492,33 @@ function totalMaterial(board, color) {
   return total;
 }
 
-function labelFromAnalysis({ isExactBest, wpLoss, isHang }) {
-  let label = "good";
-  if (isExactBest) label = "best";
-  else if (wpLoss < 0.02) label = "good";
-  else if (wpLoss < 0.06) label = "inaccuracy";
-  else if (wpLoss < 0.15) label = "mistake";
-  else label = "blunder";
+function labelFromAnalysis({ isExactBest, cpLoss, wpLoss, isHang }) {
+  if (isExactBest) return "best";
+  if (isHang) return "blunder";
 
-  if (isHang && label !== "blunder") return "blunder";
-  return label;
+  // Win-probability loss alone can under-label tactical misses in equal positions.
+  // Combine it with raw cp loss so obvious drops become blunders more reliably.
+  const normalizedCpLoss = Math.max(0, Number(cpLoss ?? 0));
+  if (normalizedCpLoss >= 260 || wpLoss >= 0.16) return "blunder";
+  if (normalizedCpLoss >= 120 || wpLoss >= 0.08) return "mistake";
+  if (normalizedCpLoss >= 60 || wpLoss >= 0.03) return "inaccuracy";
+  return "good";
+}
+
+const BOT_ELO_MIN = 700;
+const BOT_ELO_MAX = 2600;
+const PERSONALITY_ELO_OFFSETS = {
+  strategist: 0,
+  tactician: 60,
+  trickster: -40,
+  "endgame-grinder": 40,
+};
+
+function deriveBotElo(playerElo, personalityId) {
+  const base = Number.isFinite(playerElo) ? playerElo : 1000;
+  const offset = PERSONALITY_ELO_OFFSETS[personalityId] ?? 0;
+  const adaptive = base + 120 + offset;
+  return clamp(Math.round(adaptive), BOT_ELO_MIN, BOT_ELO_MAX);
 }
 
 function sanitizeGameAnalysis() {
@@ -549,7 +566,7 @@ async function analyzePlayerMoveWithStockfish({ fenBefore, fenAfter, san, ply, p
     console.warn("Hanging-piece check failed", error);
   }
 
-  const label = labelFromAnalysis({ isExactBest, wpLoss, isHang });
+  const label = labelFromAnalysis({ isExactBest, cpLoss, wpLoss, isHang });
 
   return {
     ply,
@@ -782,6 +799,7 @@ export default function App() {
   const [status, setStatus] = useState("Play");
   const [botEloUsedThisGame, setBotEloUsedThisGame] = useState(1000);
   const [currentMoveTimeMs] = useState(150);
+  const [analysisThinkTimeMs] = useState(300);
   const [selfTestResult, setSelfTestResult] = useState("");
   const [selfTestError, setSelfTestError] = useState("");
   const [selfTestBusy, setSelfTestBusy] = useState(false);
@@ -835,11 +853,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setBotEloUsedThisGame(1000);
-    setStrength({ elo: 1000 }).catch((error) => {
+    const numericDisplayedElo = Number(playerEloDisplayed);
+    const targetBotElo = deriveBotElo(Number.isFinite(numericDisplayedElo) ? numericDisplayedElo : null, personalityId);
+    setBotEloUsedThisGame(targetBotElo);
+    setStrength({ elo: targetBotElo }).catch((error) => {
       console.error("Failed to set bot strength", error);
     });
-  }, []);
+  }, [playerEloDisplayed, personalityId]);
 
   useEffect(() => {
     localStorage.setItem(PERSONALITY_STORAGE_KEY, personalityId);
@@ -867,7 +887,7 @@ export default function App() {
           ply: pendingMove.ply,
           playedMove: pendingMove,
           playerColor: youColor,
-          thinkMs: currentMoveTimeMs,
+          thinkMs: analysisThinkTimeMs,
         });
 
         setMoves((prev) =>
@@ -898,7 +918,7 @@ export default function App() {
     };
 
     runAnalysis();
-  }, [analysisQueueBusy, moves, youColor, result, currentMoveTimeMs]);
+  }, [analysisQueueBusy, moves, youColor, result, analysisThinkTimeMs]);
 
   async function handleSelfTest() {
     setSelfTestBusy(true);
