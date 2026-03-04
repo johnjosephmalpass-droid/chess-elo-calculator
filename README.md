@@ -1,16 +1,27 @@
-# React + Vite
+# Chess Elo Calculator (Move-Quality Analysis)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+A web app that estimates a player's chess strength using engine-based move quality analysis. Upload or input games, get move classifications, and see an estimated Elo based on performance.
 
-Currently, two official plugins are available:
+## Live Demo
+[(https://chess-elo-calculator.vercel.app)](https://chess-elo-calculator.vercel.app)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Features
+- **Move classification** (Best / Good / Inaccuracy / Mistake / Blunder)
+- **Engine-based analysis** using Stockfish evaluations
+- **Estimated Elo** from move quality / accuracy
+- **Adaptive bot strength** (optional / if enabled in the app)
+- Clean UI built for quick analysis
 
-## React Compiler
+## Tech Stack
+- **React + Vite**
+- **TypeScript** (if you used it)
+- **Stockfish** (engine integration)
+- Deployed on **Vercel**
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Getting Started (Local)
+```bash
+# install dependencies
+npm install
 
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+# run dev server
+npm run dev
